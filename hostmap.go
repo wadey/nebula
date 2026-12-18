@@ -659,12 +659,18 @@ func (hm *HostMap) queryVpnAddr(vpnIp netip.Addr, promoteIfce *Interface) *HostI
 // unlockedAddHostInfo assumes you have a write-lock and will add a hostinfo object to the hostmap Indexes and RemoteIndexes maps.
 // If an entry exists for the Hosts table (vpnIp -> hostinfo) then the provided hostinfo will be made primary
 func (hm *HostMap) unlockedAddHostInfo(hostinfo *HostInfo, f *Interface) {
+	for _, addr := range hostinfo.vpnAddrs {
+		hm.unlockedInnerAddHostInfo(addr, hostinfo, f)
+	}
+	hm.unlockedRegisterHostInfo(hostinfo, f)
+}
+
+// unlockedRegisterHostInfo does everything unlockedAddHostInfo does except for the per address lists, a live
+// handoff restores those itself to keep the previous process's primaries. Callers must hold the write lock.
+func (hm *HostMap) unlockedRegisterHostInfo(hostinfo *HostInfo, f *Interface) {
 	if f.dnsServer != nil {
 		remoteCert := hostinfo.ConnectionState.peerCert
 		f.dnsServer.Add(remoteCert.Certificate.Name()+".", hostinfo.vpnAddrs)
-	}
-	for _, addr := range hostinfo.vpnAddrs {
-		hm.unlockedInnerAddHostInfo(addr, hostinfo, f)
 	}
 
 	hm.Indexes[hostinfo.localIndexId] = hostinfo

@@ -7,11 +7,13 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/commands"
+	"github.com/slackhq/nebula/handoff"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
 )
@@ -59,6 +61,9 @@ type Control struct {
 	lighthouseStart        func()
 	networkChangeStart     func(rebind func())
 	connectionManagerStart func(context.Context)
+
+	handoff       handoffSettings
+	handoffResult *handoff.Result
 }
 
 type ControlHostInfo struct {
@@ -199,16 +204,31 @@ func (c *Control) Wait() error {
 	return c.f.wait()
 }
 
-// ShutdownBlock will listen for and block on term and interrupt signals, calling Control.Stop() once signalled
+// ShutdownBlock will listen for and block on term and interrupt signals, calling Control.Stop() once signalled.
+// With handoff.enabled it also hands everything to a fresh copy of the binary on SIGUSR2, returning once that
+// succeeded, see HandedOff.
 func (c *Control) ShutdownBlock() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGTERM)
 	signal.Notify(sigChan, syscall.SIGINT)
+	if len(handoffSignals) > 0 {
+		signal.Notify(sigChan, handoffSignals...)
+	}
 
-	rawSig := <-sigChan
-	sig := rawSig.String()
-	c.l.Info("Caught signal, shutting down", "signal", sig)
-	c.Stop()
+	for {
+		rawSig := <-sigChan
+		if slices.Contains(handoffSignals, rawSig) {
+			if c.tryHandoff() {
+				return
+			}
+			continue
+		}
+
+		sig := rawSig.String()
+		c.l.Info("Caught signal, shutting down", "signal", sig)
+		c.Stop()
+		return
+	}
 }
 
 // RebindUDPServer asks the UDP listener to rebind it's listener. Mainly used on mobile clients when interfaces change.

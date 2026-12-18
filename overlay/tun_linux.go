@@ -218,6 +218,12 @@ func newTunGeneric(c *config.C, l *slog.Logger, fd int, vnetHdr bool, offloadFla
 		return nil, err
 	}
 
+	return newTunFromQueueSet(c, l, qs, vnetHdr, offloadFlags, vpnNetworks, name)
+}
+
+// newTunFromQueueSet finishes building a tun around an already populated queue set, closing it on error.
+func newTunFromQueueSet(c *config.C, l *slog.Logger, qs tio.QueueSet, vnetHdr bool, offloadFlags uint, vpnNetworks []netip.Prefix, name string) (*tun, error) {
+	var err error
 	t := &tun{
 		Device:                    name,
 		readers:                   qs,

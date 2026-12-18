@@ -46,6 +46,12 @@ type ConnectionState struct {
 	writeLock      sync.Mutex
 	// epoch is this session's sessionEpoch ordinal. Immutable after creation.
 	epoch uint64
+
+	// cipherName and the raw keys are retained only so a live handoff can move this session to
+	// a new process (see handoff_state.go). They never leave memory any other way.
+	cipherName string
+	eKeyRaw    [32]byte
+	dKeyRaw    [32]byte
 }
 
 // newConnectionStateFromResult builds a fully-populated ConnectionState from a
@@ -59,13 +65,16 @@ func newConnectionStateFromResult(r *handshake.Result) (*ConnectionState, error)
 	}
 
 	ci := &ConnectionState{
-		myCert:    r.MyCert,
-		initiator: r.Initiator,
-		peerCert:  r.RemoteCert,
-		eKey:      noiseutil.NewCipherState(r.EKey, r.Cipher),
-		dKey:      noiseutil.NewCipherState(r.DKey, r.Cipher),
-		window:    NewBits(ReplayWindow),
-		epoch:     sessionEpoch.Add(1),
+		myCert:     r.MyCert,
+		initiator:  r.Initiator,
+		peerCert:   r.RemoteCert,
+		cipherName: r.Cipher.CipherName(),
+		eKeyRaw:    r.EKey.UnsafeKey(),
+		dKeyRaw:    r.DKey.UnsafeKey(),
+		eKey:       noiseutil.NewCipherState(r.EKey, r.Cipher),
+		dKey:       noiseutil.NewCipherState(r.DKey, r.Cipher),
+		window:     NewBits(ReplayWindow),
+		epoch:      sessionEpoch.Add(1),
 	}
 	ci.messageCounter.Add(r.MessageIndex)
 	for i := uint64(1); i <= r.MessageIndex; i++ {
@@ -86,7 +95,8 @@ func (cs *ConnectionState) MarshalJSON() ([]byte, error) {
 func (cs *ConnectionState) NextMessageCounter() (uint64, bool) {
 	c := cs.messageCounter.Add(1)
 	if c >= RejectAfterMessages {
-		cs.messageCounter.Store(RejectAfterMessages)
+		// CAS rather than Store so we never clobber a value written since our Add, see unfreezeTx
+		cs.messageCounter.CompareAndSwap(c, RejectAfterMessages)
 		return c, false
 	}
 	return c, true

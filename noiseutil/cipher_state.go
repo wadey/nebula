@@ -1,6 +1,7 @@
 package noiseutil
 
 import (
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"math"
@@ -48,6 +49,35 @@ func NewCipherState(s *noise.CipherState, cipherFunc noise.CipherFunc) CipherSta
 		return NewCipherStateAESGCM(s)
 	case noise.CipherChaChaPoly.CipherName():
 		return NewCipherStateChaChaPoly(s)
+	default:
+		panic(fmt.Sprintf("noiseutil: unsupported cipher %q", cipherFunc.CipherName()))
+	}
+}
+
+// CipherFuncByName returns the data-plane noise.CipherFunc for a CipherName(), honoring the fips140 selection for AES-GCM.
+func CipherFuncByName(name string) (noise.CipherFunc, error) {
+	switch name {
+	case CipherAESGCM.CipherName():
+		return CipherAESGCM, nil
+	case noise.CipherChaChaPoly.CipherName():
+		return noise.CipherChaChaPoly, nil
+	default:
+		return nil, fmt.Errorf("noiseutil: unsupported cipher %q", name)
+	}
+}
+
+// NewCipherStateFromKey rebuilds a data-plane CipherState from a raw key previously exported with
+// noise.CipherState.UnsafeKey. The caller owns nonce management, as with NewCipherState.
+func NewCipherStateFromKey(cipherFunc noise.CipherFunc, k [32]byte) CipherState {
+	c := cipherFunc.Cipher(k)
+	if cs, ok := c.(CipherState); ok {
+		return cs
+	}
+	switch cipherFunc.CipherName() {
+	case noise.CipherAESGCM.CipherName():
+		return &CipherStateAESGCM{c: c.(cipher.AEAD)}
+	case noise.CipherChaChaPoly.CipherName():
+		return &CipherStateChaChaPoly{c: c.(cipher.AEAD)}
 	default:
 		panic(fmt.Sprintf("noiseutil: unsupported cipher %q", cipherFunc.CipherName()))
 	}

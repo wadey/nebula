@@ -1,12 +1,17 @@
 package udp
 
 import (
+	"errors"
 	"net/netip"
+	"time"
 
 	"github.com/slackhq/nebula/config"
 )
 
 const MTU = 9001
+
+// ErrPaused is returned by ListenOut when the reader was stopped with Pause, the socket is still open.
+var ErrPaused = errors.New("udp reader paused")
 
 // MaxWriteBatch is the largest batch any Conn.WriteBatch implementation is
 // required to accept. Callers SHOULD NOT pass more than this per call; Linux
@@ -24,6 +29,9 @@ type Settings struct {
 	Multi    bool
 	Batch    int
 	Offloads bool
+	// ReadTimeout, when set, bounds each blocking read so a paused reader notices within it. Only linux
+	// honors it, a live handoff needs it to stop readers without shutting down a socket it shares.
+	ReadTimeout time.Duration
 }
 
 type Conn interface {

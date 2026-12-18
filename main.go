@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -16,6 +17,7 @@ import (
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/cpupick"
+	"github.com/slackhq/nebula/handoff"
 	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/sshd"
@@ -32,7 +34,29 @@ const maxRoutines = 1 << 16
 // The reject headroom must exceed every sender that can be mid-reservation at once, about two per routine.
 const _ = noiseutil.RejectHeadroom - 4*maxRoutines
 
-func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, deviceFactory overlay.DeviceFactory) (retcon *Control, reterr error) {
+// MainOption adjusts how Main builds nebula.
+type MainOption func(*mainOptions)
+
+type mainOptions struct {
+	handoffChild *handoff.Child
+}
+
+// WithHandoffChild builds nebula around the tun device and udp sockets a live handoff parent passed us. Start the
+// returned Control with StartFromHandoff.
+func WithHandoffChild(ch *handoff.Child) MainOption {
+	return func(o *mainOptions) { o.handoffChild = ch }
+}
+
+func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, deviceFactory overlay.DeviceFactory, opts ...MainOption) (retcon *Control, reterr error) {
+	var mo mainOptions
+	for _, o := range opts {
+		o(&mo)
+	}
+	child := mo.handoffChild
+	if child != nil && configTest {
+		return nil, errors.New("a handoff child can not run a config test")
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	// The goroutines started below stop only when this context does, and only a caller holding the
 	// Control can arrange that. Cancel whenever we are not handing one back, which covers an error
@@ -79,13 +103,16 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		// host config in the event of a restart after an unclean shutdown.
 		hd, hdErr = newHostDNSFromConfig(l, c)
 		defer func() {
-			if retcon == nil {
+			// A handoff child failing to start leaves the parent running with its DNS config in place
+			if retcon == nil && child == nil {
 				hd.Restore()
 			}
 		}()
 		// Start recovery before everything is up, to give us the best chance of recovering
-		// in a persistent failure case.
-		hd.Recover()
+		// in a persistent failure case. A handoff child must not, the parent's DNS config is live, not stale.
+		if child == nil {
+			hd.Recover()
+		}
 	}
 	if hdErr != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to configure host DNS", hdErr)
@@ -160,6 +187,34 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		l.Info("Using routine-local conntrack cache", "duration", conntrackCacheTimeout)
 	}
 
+	handoffCfg := loadHandoffSettings(l, c.GetBool("handoff.enabled", false), c.GetString("handoff.binary", ""),
+		c.GetDuration("handoff.timeout", 30*time.Second))
+	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
+		r.RestartRequiredIfChanged("handoff.enabled", "handoff.binary", "handoff.timeout")
+	})
+
+	var childTunFds, childUDPFds []int
+	if child != nil {
+		ack := child.Manifest()
+		childTunFds = child.TunFds()
+		childUDPFds = child.UDPFds()
+		// Each tun queue is read by one routine and each udp socket hashes flows to one, a mismatch would
+		// blackhole whatever lands on the extras
+		if len(childTunFds) != routines || len(childUDPFds) != routines {
+			for _, fd := range append(childTunFds, childUDPFds...) {
+				_ = closeFd(fd)
+			}
+			return nil, fmt.Errorf("handoff passed %d tun queues and %d udp sockets but routines is %d, they must match",
+				len(childTunFds), len(childUDPFds), routines)
+		}
+		deviceFactory = overlay.NewHandoffDeviceFactory(overlay.HandoffState{
+			Name:         ack.TunName,
+			VnetHdr:      ack.TunVnetHdr,
+			OffloadFlags: uint(ack.TunOffloadFlags),
+			Fds:          childTunFds,
+		})
+	}
+
 	var tun overlay.Device
 	if !configTest {
 		c.CatchHUP(ctx)
@@ -228,7 +283,19 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				Batch:    batchSize,
 				Offloads: c.GetBool("listen.udp_offloads", false),
 			}
-			udpServer, err := udp.NewListener(l, udpSettings)
+			if handoffCfg.enabled || child != nil {
+				udpSettings.ReadTimeout = handoffReadTimeout
+			}
+			var udpServer udp.Conn
+			if child != nil {
+				udpServer, err = udp.NewListenerFromFd(l, udpSettings, childUDPFds[i])
+				childUDPFds[i] = -1
+				if err == nil {
+					markShared(udpServer)
+				}
+			} else {
+				udpServer, err = udp.NewListener(l, udpSettings)
+			}
 			if err != nil {
 				return nil, util.NewContextualError("Failed to open udp listener", m{"queue": i}, err)
 			}
@@ -413,6 +480,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		connectionManagerStart: connManager.Start,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
+		handoff:                handoffCfg,
 	}, nil
 }
 

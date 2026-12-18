@@ -29,6 +29,9 @@ const (
 )
 
 type connectionManager struct {
+	// pauseLock is held for writing while a live handoff has traffic stopped, no tunnel is checked meanwhile.
+	pauseLock sync.RWMutex
+
 	// relayUsed holds which relay localIndexs are in use
 	relayUsed     map[uint32]struct{}
 	relayUsedLock *sync.RWMutex
@@ -164,6 +167,7 @@ func (cm *connectionManager) Start(ctx context.Context) {
 			return
 
 		case now := <-clockSource.C:
+			cm.pauseLock.RLock()
 			cm.trafficTimer.Advance(now)
 			for {
 				localIndex, has := cm.trafficTimer.Purge()
@@ -173,6 +177,7 @@ func (cm *connectionManager) Start(ctx context.Context) {
 
 				cm.doTrafficCheck(localIndex, p, nb, out, now)
 			}
+			cm.pauseLock.RUnlock()
 		}
 	}
 }

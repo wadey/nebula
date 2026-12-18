@@ -87,6 +87,10 @@ type FirewallConntrack struct {
 
 	Conns      map[firewall.Packet]*conn
 	TimerWheel *TimerWheel[firewall.Packet]
+
+	// dirty collects flows added while a live handoff streams the table, they go out again in its final delta.
+	// nil when no handoff is running.
+	dirty map[firewall.Packet]struct{}
 }
 
 // FirewallTable is the entry point for a rule, the evaluation order is:
@@ -630,6 +634,9 @@ func (f *Firewall) addConn(fp firewall.Packet, incoming bool) {
 	c.rulesVersion = f.rulesVersion
 	c.Expires = time.Now().Add(timeout)
 	conntrack.Conns[fp] = c
+	if conntrack.dirty != nil {
+		conntrack.dirty[fp] = struct{}{}
+	}
 	conntrack.Unlock()
 }
 

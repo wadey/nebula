@@ -98,3 +98,27 @@ func (c *pollQueueSet) Close() error {
 
 	return errors.Join(errs...)
 }
+
+// Resume undoes Shutdown so readers can be started again on the same fds, for a handoff that was abandoned.
+func (c *pollQueueSet) Resume() error {
+	if c.closed.Load() {
+		return errors.New("queue set already closed")
+	}
+	// Reading the eventfd resets its counter, readers stop seeing POLLIN on it
+	var buf [8]byte
+	_, _ = unix.Read(c.shutdownFd, buf[:])
+	for _, x := range c.pq {
+		x.shutdown.Store(false)
+	}
+	c.shutdown.Store(false)
+	return nil
+}
+
+// Fds returns the kernel queue fds in the set, for a handoff to pass to the next process.
+func (c *pollQueueSet) Fds() []int {
+	out := make([]int, len(c.pq))
+	for i, x := range c.pq {
+		out[i] = x.fd
+	}
+	return out
+}

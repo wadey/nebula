@@ -6,10 +6,12 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/slackhq/nebula"
 	"github.com/slackhq/nebula/cmd/internal/ctl"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handoff"
 	"github.com/slackhq/nebula/localapi"
 	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/util"
@@ -91,14 +93,37 @@ func main() {
 		}
 	})
 
-	ctrl, err := nebula.Main(c, *configTest, Build, l, nil)
+	// A running nebula that is handing itself off started us, join it before building anything
+	var hc *handoff.Child
+	var opts []nebula.MainOption
+	if !*configTest {
+		hc, err = handoff.OpenChild(Build, c.GetDuration("handoff.timeout", 30*time.Second))
+		if err != nil {
+			l.Error("Failed to join the handoff parent", "error", err)
+			os.Exit(1)
+		}
+		if hc != nil {
+			l.Info("Started by a live handoff")
+			opts = append(opts, nebula.WithHandoffChild(hc))
+		}
+	}
+
+	ctrl, err := nebula.Main(c, *configTest, Build, l, nil, opts...)
 	if err != nil {
+		if hc != nil {
+			hc.Abort(err.Error())
+		}
 		util.LogWithContextIfNeeded("Failed to start", err, l)
 		os.Exit(1)
 	}
 
 	if !*configTest {
-		if err := ctrl.Start(); err != nil {
+		if hc != nil {
+			err = ctrl.StartFromHandoff(hc)
+		} else {
+			err = ctrl.Start()
+		}
+		if err != nil {
 			util.LogWithContextIfNeeded("Error while running", err, l)
 			os.Exit(1)
 		}
@@ -113,6 +138,14 @@ func main() {
 		// os.Exit skips deferred calls, so the sockets are removed here, before either
 		// exit below, rather than left to a deferred Stop that would never run.
 		local.Stop()
+
+		if childPid, release, ok := ctrl.HandedOff(); ok {
+			// The replacement owns every tunnel, the tun device and the udp sockets now
+			notifyMainPID(l, childPid)
+			l.Info("Handed off to the new process, goodbye", "pid", childPid)
+			release()
+			os.Exit(0)
+		}
 
 		if err != nil {
 			l.Error("Nebula stopped due to fatal error", "error", err)

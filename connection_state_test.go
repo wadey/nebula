@@ -25,11 +25,18 @@ import (
 // real cipher states for tests that need to exercise post-handshake glue.
 func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 	t.Helper()
+	initR, respR, _ = runTestHandshakeWithPool(t)
+	return initR, respR
+}
+
+// runTestHandshakeWithPool is runTestHandshake that also returns the CA pool both certificates verify against.
+func runTestHandshakeWithPool(t *testing.T) (initR, respR *handshake.Result, caPool *cert.CAPool) {
+	t.Helper()
 
 	ca, _, caKey, _ := ct.NewTestCaCert(
 		cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil,
 	)
-	caPool := ct.NewTestCAPool(ca)
+	caPool = ct.NewTestCAPool(ca)
 
 	makeCreds := func(name string, networks []netip.Prefix) handshake.GetCredentialFunc {
 		c, _, rawKey, _ := ct.NewTestCert(
@@ -83,7 +90,7 @@ func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 	require.NoError(t, err)
 	require.NotNil(t, initR)
 
-	return initR, respR
+	return initR, respR, caPool
 }
 
 func TestConnectionState_NextMessageCounter(t *testing.T) {

@@ -18,6 +18,9 @@ SyslogIdentifier=nebula
 #AmbientCapabilities=CAP_NET_ADMIN
 
 ExecReload=/bin/kill -HUP $MAINPID
+# With handoff.enabled, replace a running nebula (after upgrading the binary) without dropping any tunnel:
+#   systemctl kill -s USR2 --kill-whom=main nebula
+# The old process hands everything to the new one and reports its pid to systemd as the new MAINPID.
 ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
 Restart=always
 

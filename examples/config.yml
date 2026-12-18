@@ -544,6 +544,23 @@ logging:
   # This setting is reloadable
   #inactivity_timeout: 10m
 
+# EXPERIMENTAL, linux only: live handoff lets a running nebula be replaced (for example by an upgraded binary) without
+# dropping a single tunnel. On SIGUSR2 nebula execs handoff.binary and passes it the tun device, the udp sockets,
+# every established tunnel (keys and replay state included) and the firewall conntrack table over a private socket
+# pair, then exits once the new process is live. Peers never see a handshake and traffic pauses for about a
+# millisecond. If anything goes wrong before the new process takes over, the running one carries on.
+# With systemd: `systemctl kill -s USR2 --kill-whom=main nebula`, the unit needs Type=notify (see
+# examples/service_scripts/nebula.service).
+# The new process must be configured with the same routines, listen.host and listen.port. Peers whose certificate
+# its config no longer trusts are dropped. None of these settings are reloadable.
+#handoff:
+  #enabled: false
+  # The binary to exec. It and every directory above it must be owned by root or the user nebula runs as and not be
+  # group or world writable, it is handed every session key. Defaults to the path nebula was started with.
+  #binary: /usr/local/bin/nebula
+  # How long the whole handoff may take before it is abandoned.
+  #timeout: 30s
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.

@@ -7,3 +7,7 @@ import "log/slog"
 func notifyReady(_ *slog.Logger) {
 	// No init service to notify
 }
+
+func notifyMainPID(_ *slog.Logger, _ int) {
+	// No init service to notify
+}

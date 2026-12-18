@@ -90,6 +90,8 @@ type Interface struct {
 	routines              int
 	disconnectInvalid     atomic.Bool
 	closed                atomic.Bool
+	// handoffPaused is set while a live handoff has the readers stopped, their exit is not an error then
+	handoffPaused atomic.Bool
 	// cpuAffinity, when non-empty, names the CPUs each TUN reader goroutine
 	// should pin to. Queue i pins to cpuAffinity[i % len(cpuAffinity)].
 	// Empty falls back to the default pin-to-(allowed CPU) behavior.
@@ -434,7 +436,7 @@ func (f *Interface) listenOut(i int) {
 	// An error after teardown began is shutdown noise, the closed flag covers resources
 	// Close releases itself and the cancelled ctx covers ones torn down by their owners
 	// reacting to it, like the user device pipes
-	if err != nil && !f.closed.Load() && f.ctx.Err() == nil {
+	if err != nil && !f.closed.Load() && f.ctx.Err() == nil && !f.handoffPaused.Load() {
 		f.l.Error("Error while reading inbound packet, closing", "error", err)
 		f.onFatal(err)
 	}
@@ -480,7 +482,7 @@ func (f *Interface) listenIn(queue tio.Queue, i int) {
 		pkts, err := queue.Read()
 		if err != nil {
 			// Same shutdown noise handling as listenOut
-			if !f.closed.Load() && f.ctx.Err() == nil {
+			if !f.closed.Load() && f.ctx.Err() == nil && !f.handoffPaused.Load() {
 				f.l.Error("Error while reading outbound packet, closing", "error", err, "reader", i)
 				f.onFatal(err)
 			}

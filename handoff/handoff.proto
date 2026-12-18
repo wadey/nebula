@@ -1,0 +1,113 @@
+syntax = "proto3";
+package handoff;
+
+option go_package = "github.com/slackhq/nebula/handoff";
+
+// Frame is the only message on the wire, each one length prefixed. See transport.go.
+message Frame {
+  oneof msg {
+    Hello hello = 1;
+    HelloAck hello_ack = 2;
+    Tunnels tunnels = 3;
+    Conntrack conntrack = 4;
+    SnapshotDone snapshot_done = 5;
+    ReadyToCommit ready_to_commit = 6;
+    Final final = 7;
+    Committing committing = 8;
+    Committed committed = 9;
+    Abort abort = 10;
+  }
+}
+
+// Hello is the child's first frame.
+message Hello {
+  uint32 protocol_version = 1;
+  string build_version = 2;
+}
+
+// HelloAck describes the file descriptors the child inherited, in ExtraFiles order after the socket.
+message HelloAck {
+  uint32 protocol_version = 1;
+  string build_version = 2;
+  string tun_name = 3;
+  bool tun_vnet_hdr = 4;
+  uint32 tun_offload_flags = 5;
+  uint32 tun_queues = 6;
+  repeated string udp_addrs = 7;
+}
+
+message Relay {
+  int32 type = 1;
+  int32 state = 2;
+  uint32 local_index = 3;
+  uint32 remote_index = 4;
+  bytes peer_addr = 5;
+}
+
+// Counters is the per-session replay and nonce state, only authoritative in Final.
+message Counters {
+  uint32 local_index = 1;
+  uint64 tx_counter = 2;
+  uint64 rx_current = 3;
+  repeated uint64 rx_bits = 4;
+}
+
+message Tunnel {
+  uint32 local_index = 1;
+  uint32 remote_index = 2;
+  repeated bytes vpn_addrs = 3;
+  bytes remote = 4;
+  string cipher = 5;
+  bytes e_key = 6;
+  bytes d_key = 7;
+  bytes my_cert = 8;
+  bytes peer_cert = 9;
+  bool initiator = 10;
+  uint64 last_handshake_time = 11;
+  repeated bytes relays = 12;
+  repeated Relay relay_for = 13;
+  Counters counters = 14;
+}
+
+message Tunnels {
+  repeated Tunnel tunnels = 1;
+}
+
+// Conntrack holds packed fixed size conntrack records, see conntrackRecordLen in the nebula package.
+message Conntrack {
+  bytes records = 1;
+}
+
+message SnapshotDone {
+  uint64 tunnels = 1;
+  uint64 conntrack = 2;
+}
+
+message ReadyToCommit {}
+
+// HostList is the most-recent-first list of local indexes holding a vpn address, the first is primary.
+message HostList {
+  bytes addr = 1;
+  repeated uint32 local_indexes = 2;
+}
+
+// Final is sent after the parent stopped every reader and froze every session's tx counter.
+// Staged tunnels not named in counters or new_tunnels are gone.
+message Final {
+  repeated Counters counters = 1;
+  repeated Tunnel new_tunnels = 2;
+  repeated HostList hosts = 3;
+  bytes conntrack = 4;
+}
+
+// Committing is written by the child before it may send anything under a transferred key.
+message Committing {}
+
+message Committed {
+  uint64 tunnels = 1;
+  uint64 dropped = 2;
+}
+
+message Abort {
+  string reason = 1;
+}

@@ -21,6 +21,10 @@ import (
 type StdConn struct {
 	sysFd  int
 	closed atomic.Bool
+	// paused stops ListenOut without touching the socket, see Pause
+	paused atomic.Bool
+	// shared means another process holds this socket too (a live handoff), Shutdown must leave it alone
+	shared atomic.Bool
 	isV4   bool
 	l      *slog.Logger
 	batch  int
@@ -69,6 +73,46 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 	if err = unix.Bind(fd, sa); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("unable to bind to socket: %w", err)
+	}
+
+	return newStdConn(l, s, fd)
+}
+
+// NewListenerFromFd adopts a bound udp socket a live handoff passed us. It must be bound where s says to listen.
+func NewListenerFromFd(l *slog.Logger, s Settings, fd int) (Conn, error) {
+	typ, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil || typ != unix.SOCK_DGRAM {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("handoff udp fd %d is not a datagram socket", fd)
+	}
+	unix.CloseOnExec(fd)
+	out, err := newStdConn(l, s, fd)
+	if err != nil {
+		return nil, err
+	}
+	addr, err := out.LocalAddr()
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if (s.Listen.Port() != 0 && addr.Port() != s.Listen.Port()) ||
+		(!s.Listen.Addr().IsUnspecified() && addr.Addr().Unmap() != s.Listen.Addr().Unmap()) {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("handoff udp socket is bound to %s, config wants %s", addr, s.Listen)
+	}
+	if s.Listen.Addr().Is4() != (addr.Addr().Is4() || addr.Addr().Is4In6()) {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("handoff udp socket family does not match %s", s.Listen)
+	}
+	return out, nil
+}
+
+func newStdConn(l *slog.Logger, s Settings, fd int) (*StdConn, error) {
+	// Always written, an adopted socket may carry the previous owner's value
+	tv := unix.NsecToTimeval(s.ReadTimeout.Nanoseconds())
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("unable to set SO_RCVTIMEO: %w", err)
 	}
 
 	out := &StdConn{sysFd: fd, isV4: s.Listen.Addr().Is4(), l: l, batch: s.Batch}
@@ -274,6 +318,9 @@ func (u *StdConn) ListenOut(r EncReader, flush func()) error {
 		if u.closed.Load() {
 			return net.ErrClosed
 		}
+		if u.paused.Load() {
+			return ErrPaused
+		}
 		if cmsgSpace > 0 {
 			for i := range msgs {
 				setMsgControllen(&msgs[i].Hdr, cmsgSpace)
@@ -282,8 +329,9 @@ func (u *StdConn) ListenOut(r EncReader, flush func()) error {
 
 		n, err := u.recvmmsg(msgs)
 		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue // interrupted by a signal, retry the read
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+				// interrupted by a signal or SO_RCVTIMEO ran out, check for a pause and retry the read
+				continue
 			}
 			// net.ErrClosed after Close() is teardown, absorbed by the caller's
 			// closed flag like the other platforms; anything else is a real error.
@@ -291,6 +339,10 @@ func (u *StdConn) ListenOut(r EncReader, flush func()) error {
 		}
 
 		for i := range n {
+			if msgs[i].Len == 0 {
+				// Nothing nebula sends is empty, Pause uses one to wake us
+				continue
+			}
 			from := getFrom(names, i, u.isV4)
 			payload := buffers[i][:msgs[i].Len]
 
@@ -474,9 +526,55 @@ func (u *StdConn) getMemInfo(meminfo *[unix.SK_MEMINFO_VARS]uint32) error {
 	return nil
 }
 
+// Pause stops ListenOut, which returns ErrPaused, without touching the socket. Another process can then read it.
+// The reader notices on its next datagram, the empty one sent here to wake it, or once SO_RCVTIMEO runs out.
+func (u *StdConn) Pause() {
+	u.paused.Store(true)
+	addr, err := u.LocalAddr()
+	if err != nil {
+		return
+	}
+	ip := addr.Addr()
+	if ip.IsUnspecified() {
+		if u.isV4 {
+			ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		} else {
+			ip = netip.IPv6Loopback()
+		}
+	}
+	var sa unix.Sockaddr
+	if u.isV4 {
+		sa = &unix.SockaddrInet4{Port: int(addr.Port()), Addr: ip.Unmap().As4()}
+	} else {
+		sa = &unix.SockaddrInet6{Port: int(addr.Port()), Addr: ip.As16()}
+	}
+	// With SO_REUSEPORT this may land on a sibling socket instead, SO_RCVTIMEO covers that
+	_ = unix.Sendto(u.sysFd, nil, unix.MSG_DONTWAIT, sa)
+}
+
+// Resume lets ListenOut be called again after Pause.
+func (u *StdConn) Resume() {
+	u.paused.Store(false)
+}
+
+// Fd is the socket, for a live handoff to pass on. It stays owned by u.
+func (u *StdConn) Fd() int {
+	return u.sysFd
+}
+
+// SetShared records whether another process holds this socket too, while it does Shutdown and Close only
+// release our fd and leave the socket working for the other process.
+func (u *StdConn) SetShared(shared bool) {
+	u.shared.Store(shared)
+}
+
 // Shutdown wakes the reader without releasing the fd, Close only once it has exited
 func (u *StdConn) Shutdown() error {
 	u.closed.Store(true)
+	if u.shared.Load() {
+		// shutdown(2) acts on the socket every process shares, not our fd. The readers are already gone.
+		return nil
+	}
 	// shutdown(2) on an unconnected socket returns ENOTCONN but still wakes the reader, so ignore the error
 	_ = unix.Shutdown(u.sysFd, unix.SHUT_RDWR)
 	return nil
