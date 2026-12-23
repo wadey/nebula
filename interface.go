@@ -283,7 +283,18 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 // other services that want to bind listeners to its IP may do so successfully. However,
 // the interface isn't going to process anything until run() is called.
 func (f *Interface) activate() error {
-	// actually turn on tun dev
+	if err := f.prepare(); err != nil {
+		return err
+	}
+	// On error the caller owns the cleanup, Control.Start cancels the service context
+	// before releasing our resources so a waiter never observes a live context
+	return f.inside.Activate()
+}
+
+// prepare sets up the reader queues without touching the tun device's addresses or routes, activate finishes
+// the job. A handoff child runs the two apart, it may not change the device until the parent can no longer
+// resume on it.
+func (f *Interface) prepare() error {
 
 	addr, err := f.outside.LocalAddr()
 	if err != nil {
@@ -330,12 +341,6 @@ func (f *Interface) activate() error {
 
 	for i := range f.queues {
 		f.batchers[i] = batch.NewMultiCoalescer(f.queues[i], f.l)
-	}
-
-	// On error the caller owns the cleanup, Control.Start cancels the service context
-	// before releasing our resources so a waiter never observes a live context
-	if err = f.inside.Activate(); err != nil {
-		return err
 	}
 
 	return nil

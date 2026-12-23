@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// DefaultCommitTimeout is ParentConfig.CommitTimeout when unset.
+const DefaultCommitTimeout = 5 * time.Second
+
 // EnvFD names the inherited fd of the handoff socket in the child. Its presence is how a process learns
 // it was started by a handoff.
 const EnvFD = "NEBULA_HANDOFF_FD"
@@ -34,8 +37,12 @@ type ParentConfig struct {
 	Binary       string
 	Args         []string
 	BuildVersion string
-	Timeout      time.Duration
-	L            *slog.Logger
+	// Timeout bounds the whole handoff.
+	Timeout time.Duration
+	// CommitTimeout bounds the part where traffic is stopped, from Quiesce until the child says Committed. A
+	// child that stalls there is a full outage, so this is much shorter than Timeout.
+	CommitTimeout time.Duration
+	L             *slog.Logger
 }
 
 // Result describes a completed handoff, the caller must now exit without tearing down the shared state.
@@ -48,6 +55,23 @@ type Result struct {
 	// Release tells the child we have let go of our listeners (sshd, stats, dns, the local api) so it can
 	// bind them. Call it after releasing those, right before exiting.
 	Release func()
+
+	// exited closes once the child has exited and been reaped
+	exited <-chan struct{}
+}
+
+// ChildAlive reports whether the child is still running. The parent must not exit cleanly if it is not, nothing
+// would be left holding the tunnels and a supervisor that only restarts on failure would leave nebula down.
+func (r *Result) ChildAlive() bool {
+	if r.exited == nil {
+		return true
+	}
+	select {
+	case <-r.exited:
+		return false
+	default:
+		return true
+	}
 }
 
 // Sink is the new nebula, the side taking the state over.

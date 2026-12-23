@@ -81,6 +81,7 @@ func RunParent(ctx context.Context, cfg ParentConfig, src Source) (*Result, erro
 	res, err := runParentProtocol(ctx, newConn(nc, cfg.Timeout), cfg, ack, src, kill, exited)
 	if res != nil {
 		res.ChildPid = cmd.Process.Pid
+		res.exited = exited
 	}
 	return res, err
 }
@@ -91,6 +92,9 @@ func runParentProtocol(ctx context.Context, c *conn, cfg ParentConfig, ack *Hell
 	l := cfg.L
 	if l == nil {
 		l = slog.New(slog.DiscardHandler)
+	}
+	if cfg.CommitTimeout <= 0 {
+		cfg.CommitTimeout = DefaultCommitTimeout
 	}
 	ack.ProtocolVersion = ProtocolVersion
 	ack.BuildVersion = cfg.BuildVersion
@@ -112,7 +116,8 @@ func runParentProtocol(ctx context.Context, c *conn, cfg ParentConfig, ack *Hell
 		return nil, err
 	}
 
-	c.setDeadline(time.Now().Add(cfg.Timeout))
+	overall := time.Now().Add(cfg.Timeout)
+	c.setDeadline(overall)
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -169,8 +174,16 @@ func runParentProtocol(ctx context.Context, c *conn, cfg ParentConfig, ack *Hell
 		return fail(errors.New("handoff child sent an unexpected frame instead of ReadyToCommit"))
 	}
 
-	// From here on traffic stops until the child is live
+	// From here on traffic stops until the child is live, a stall now is an outage so it gets a tighter bound
 	gapStart := time.Now()
+	commitDeadline := gapStart.Add(cfg.CommitTimeout)
+	if commitDeadline.Before(overall) {
+		c.setDeadline(commitDeadline)
+	}
+	if ctx.Err() != nil {
+		// The watcher may have fired before we moved the deadline
+		c.setDeadline(time.Now())
+	}
 	quiesced = true
 	if err := src.Quiesce(); err != nil {
 		return fail(fmt.Errorf("failed to quiesce: %w", err))

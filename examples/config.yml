@@ -560,6 +560,10 @@ logging:
   #binary: /usr/local/bin/nebula
   # How long the whole handoff may take before it is abandoned.
   #timeout: 30s
+  # How long traffic may stay stopped while the new process takes over, from the final state transfer until it
+  # reports live. If the new process stalls past this, the old one resumes, re-handshaking every tunnel when the
+  # new process may already have used the keys.
+  #commit_timeout: 5s
 
 # Nebula security group configuration
 firewall:

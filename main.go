@@ -188,9 +188,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	handoffCfg := loadHandoffSettings(l, c.GetBool("handoff.enabled", false), c.GetString("handoff.binary", ""),
-		c.GetDuration("handoff.timeout", 30*time.Second))
+		c.GetDuration("handoff.timeout", 30*time.Second), c.GetDuration("handoff.commit_timeout", handoff.DefaultCommitTimeout))
 	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
-		r.RestartRequiredIfChanged("handoff.enabled", "handoff.binary", "handoff.timeout")
+		r.RestartRequiredIfChanged("handoff.enabled", "handoff.binary", "handoff.timeout", "handoff.commit_timeout")
 	})
 
 	var childTunFds, childUDPFds []int

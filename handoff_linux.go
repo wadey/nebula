@@ -34,9 +34,10 @@ const (
 )
 
 type handoffSettings struct {
-	enabled bool
-	binary  string
-	timeout time.Duration
+	enabled       bool
+	binary        string
+	timeout       time.Duration
+	commitTimeout time.Duration
 }
 
 // tryHandoff runs a live handoff and reports whether this process must now exit.
@@ -57,11 +58,12 @@ func (c *Control) tryHandoff() bool {
 	c.l.Info("Starting live handoff", "binary", c.handoff.binary)
 	src := newHandoffSource(c)
 	res, err := handoff.RunParent(c.ctx, handoff.ParentConfig{
-		Binary:       c.handoff.binary,
-		Args:         os.Args[1:],
-		BuildVersion: c.f.version,
-		Timeout:      c.handoff.timeout,
-		L:            c.l,
+		Binary:        c.handoff.binary,
+		Args:          os.Args[1:],
+		BuildVersion:  c.f.version,
+		Timeout:       c.handoff.timeout,
+		CommitTimeout: c.handoff.commitTimeout,
+		L:             c.l,
 	}, src)
 	if err != nil {
 		c.l.Error("Live handoff failed, carrying on", "error", err)
@@ -73,14 +75,11 @@ func (c *Control) tryHandoff() bool {
 	return true
 }
 
-// HandedOff reports whether this process gave its tunnels to the replacement with pid childPid and must exit
-// without cleaning up. Call release once the listeners outside of Control (the local api) are let go, right
-// before exiting.
-func (c *Control) HandedOff() (childPid int, release func(), ok bool) {
-	if c.handoffResult == nil {
-		return 0, nil, false
-	}
-	return c.handoffResult.ChildPid, c.handoffResult.Release, true
+// HandedOff reports whether this process gave its tunnels to a replacement and must exit without cleaning up.
+// Call Release on the result once the listeners outside of Control (the local api) are let go, right before
+// exiting, and exit with a failure if the replacement is no longer alive.
+func (c *Control) HandedOff() (*handoff.Result, bool) {
+	return c.handoffResult, c.handoffResult != nil
 }
 
 // stopForHandoff is Stop without anything visible from the outside: no CloseTunnel to peers, the tun device
@@ -534,12 +533,13 @@ func (c *Control) StartFromHandoff(ch *handoff.Child) error {
 		return ErrUnknownState
 	}
 
-	// Activation only converges the adopted device on our config, do it before the parent stops traffic
-	if err := c.f.activate(); err != nil {
+	// Only the reader queues for now. The device stays exactly as the parent configured it until we have
+	// committed, a handoff that aborts must leave the parent running on its own addresses and routes.
+	if err := c.f.prepare(); err != nil {
+		c.state = StateStopped
 		c.stateLock.Unlock()
 		ch.Abort(err.Error())
 		c.cancel()
-		c.state = StateStopped
 		return err
 	}
 
@@ -580,6 +580,13 @@ func (c *Control) StartFromHandoff(ch *handoff.Child) error {
 		c.l.Warn("Failed to tell the handoff parent we are live", "error", err)
 	}
 
+	// The parent can not take the device back anymore, converge it on our config (addresses, mtu, routes). Past
+	// the commit there is nothing to fall back to: failing here exits and a supervisor starts nebula from scratch.
+	if err := c.f.inside.Activate(); err != nil {
+		ch.Close()
+		return fmt.Errorf("failed to configure the adopted tun device: %w", err)
+	}
+
 	ch.WaitParent(c.handoff.timeout)
 	// The parent is gone, the sockets are ours alone and a later Stop must wake readers the normal way
 	for _, w := range c.f.writers {
@@ -600,8 +607,8 @@ func (c *Control) StartFromHandoff(ch *handoff.Child) error {
 	return nil
 }
 
-func loadHandoffSettings(l *slog.Logger, cfgEnabled bool, binary string, timeout time.Duration) handoffSettings {
-	s := handoffSettings{enabled: cfgEnabled, timeout: timeout}
+func loadHandoffSettings(l *slog.Logger, cfgEnabled bool, binary string, timeout, commitTimeout time.Duration) handoffSettings {
+	s := handoffSettings{enabled: cfgEnabled, timeout: timeout, commitTimeout: commitTimeout}
 	if !cfgEnabled {
 		return s
 	}

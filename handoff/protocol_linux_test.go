@@ -3,6 +3,7 @@ package handoff
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -105,6 +106,10 @@ func socketpair(t *testing.T) (net.Conn, net.Conn) {
 
 // runPair runs the parent protocol against child, which plays the new process. child returning ends the "process".
 func runPair(t *testing.T, src *fakeSource, child func(nc net.Conn)) (*Result, error) {
+	return runPairConfig(t, ParentConfig{Timeout: 5 * time.Second}, src, child)
+}
+
+func runPairConfig(t *testing.T, cfg ParentConfig, src *fakeSource, child func(nc net.Conn)) (*Result, error) {
 	pc, cc := socketpair(t)
 	exited := make(chan struct{})
 	go func() {
@@ -116,7 +121,11 @@ func runPair(t *testing.T, src *fakeSource, child func(nc net.Conn)) (*Result, e
 		_ = cc.Close()
 		<-exited
 	}
-	return runParentProtocol(context.Background(), newConn(pc, 5*time.Second), ParentConfig{Timeout: 5 * time.Second}, &HelloAck{}, src, kill, exited)
+	res, err := runParentProtocol(context.Background(), newConn(pc, cfg.Timeout), cfg, &HelloAck{}, src, kill, exited)
+	if res != nil {
+		res.exited = exited
+	}
+	return res, err
 }
 
 func TestProtocolHappyPath(t *testing.T) {
@@ -227,4 +236,79 @@ func TestCheckBinary(t *testing.T) {
 	require.NoError(t, os.Chmod(dir, 0755))
 
 	assert.Error(t, CheckBinary("relative/nebula"))
+}
+
+// stallAfterFinal plays a child that takes the final state then hangs, optionally after saying Committing.
+func stallAfterFinal(committing bool) func(nc net.Conn) {
+	return func(nc net.Conn) {
+		ch, err := openChildConn(nc, "child", 5*time.Second)
+		if err != nil {
+			return
+		}
+		for {
+			f, err := ch.c.read()
+			if err != nil {
+				return
+			}
+			if f.GetSnapshotDone() != nil {
+				break
+			}
+		}
+		if ch.c.write(&Frame{Msg: &Frame_ReadyToCommit{ReadyToCommit: &ReadyToCommit{}}}) != nil {
+			return
+		}
+		if f, err := ch.c.read(); err != nil || f.GetFinal() == nil {
+			return
+		}
+		if committing && ch.c.write(&Frame{Msg: &Frame_Committing{Committing: &Committing{}}}) != nil {
+			return
+		}
+		// Hang until the parent kills us
+		ch.c.setDeadline(time.Time{})
+		_, _ = io.Copy(io.Discard, nc)
+	}
+}
+
+func TestProtocolCommitTimeoutBeforeCommitting(t *testing.T) {
+	src := &fakeSource{}
+	start := time.Now()
+	_, err := runPairConfig(t, ParentConfig{Timeout: 10 * time.Second, CommitTimeout: 200 * time.Millisecond}, src, stallAfterFinal(false))
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second, "a stall with traffic stopped must be cut short by the commit timeout")
+	assert.True(t, src.resumed)
+	assert.False(t, src.keysBurned, "the child never said Committing, the parent keeps its keys")
+}
+
+func TestProtocolCommitTimeoutAfterCommitting(t *testing.T) {
+	src := &fakeSource{}
+	start := time.Now()
+	_, err := runPairConfig(t, ParentConfig{Timeout: 10 * time.Second, CommitTimeout: 200 * time.Millisecond}, src, stallAfterFinal(true))
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.True(t, src.resumed)
+	assert.True(t, src.keysBurned, "the child may have used the keys, the parent must not")
+}
+
+func TestResultChildAlive(t *testing.T) {
+	src := &fakeSource{}
+	childDone := make(chan struct{})
+	res, err := runPair(t, src, func(nc net.Conn) {
+		defer close(childDone)
+		ch, err := openChildConn(nc, "child", 5*time.Second)
+		if err != nil {
+			return
+		}
+		sink := &fakeSink{}
+		if ch.Receive(sink) != nil {
+			return
+		}
+		n, d, _ := sink.Install()
+		_ = ch.Committed(n, d)
+		// Dies right after saying it is live, before the parent has exited
+	})
+	require.NoError(t, err)
+	<-childDone
+	require.Eventually(t, func() bool { return !res.ChildAlive() }, time.Second, 5*time.Millisecond,
+		"a child that died after Committed must be reported so the parent exits with a failure")
+	res.Release()
 }

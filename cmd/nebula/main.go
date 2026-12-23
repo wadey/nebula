@@ -139,11 +139,17 @@ func main() {
 		// exit below, rather than left to a deferred Stop that would never run.
 		local.Stop()
 
-		if childPid, release, ok := ctrl.HandedOff(); ok {
+		if res, ok := ctrl.HandedOff(); ok {
 			// The replacement owns every tunnel, the tun device and the udp sockets now
-			notifyMainPID(l, childPid)
-			l.Info("Handed off to the new process, goodbye", "pid", childPid)
-			release()
+			notifyMainPID(l, res.ChildPid)
+			res.Release()
+			if !res.ChildAlive() {
+				// Nothing holds the tunnels anymore. Fail so a supervisor restarts nebula from scratch, systemd
+				// refused a MAINPID that was already gone so we are still the process it is watching.
+				l.Error("The handoff replacement exited before we did, nebula is down", "pid", res.ChildPid)
+				os.Exit(1)
+			}
+			l.Info("Handed off to the new process, goodbye", "pid", res.ChildPid)
 			os.Exit(0)
 		}
 
